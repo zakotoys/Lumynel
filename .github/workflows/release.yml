@@ -9,11 +9,11 @@ on:
         required: true
         default: main
       signed:
-        description: Use protected release signing secrets (all platforms; fails if missing)
+        description: Use protected OS code-signing secrets for desktop and iOS (optional; fails if missing)
         type: boolean
         default: false
       android_format:
-        description: Android artifact format (AAB requires signed=true)
+        description: Android artifact format (always signed with the Android release keystore)
         type: choice
         options: [apk, aab]
         default: apk
@@ -97,9 +97,9 @@ jobs:
               checkoutRef = rawRef;
               if (/^[0-9a-f]{40}$/.test(rawRef)) expectedSha = rawRef;
             }
-            const signed = tagPush || requestedSigned;
-            if (!['apk', 'aab'].includes(androidFormat) || (!signed && androidFormat === 'aab')) {
-              throw new Error('AAB requires a signed release.');
+            const signed = requestedSigned;
+            if (!['apk', 'aab'].includes(androidFormat)) {
+              throw new Error('Unsupported Android artifact format.');
             }
             for (const [key, value] of Object.entries({
               checkout_ref: checkoutRef,
@@ -161,7 +161,7 @@ jobs:
               if (version !== manifest.version) throw new Error('Tag version must match app/nsh.json at the checked-out revision.');
               prerelease = Boolean(parsed.prerelease.length);
             }
-            const name = tagPush ? `Luminel ${tag}` : `Luminel ${version} build ${build} (${signed ? 'signed preview' : 'development'})`;
+            const name = tagPush ? `Luminel ${tag}` : `Luminel ${version} build ${build} (${signed ? 'signed preview' : 'unsigned preview'})`;
             const channel = prerelease ? 'preview' : 'stable';
             for (const [key, value] of Object.entries({
               signed, version, build, revision, tag, name, prerelease, channel, android_format: androidFormat,
@@ -316,24 +316,24 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-      - name: Install NSH 0.5.0 (Unix)
+      - name: Install NSH 0.9.0 (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
-          NSH_VERSION: v0.5.0
+          NSH_VERSION: v0.9.0
         run: |
-          curl --fail --show-error --location https://github.com/longbridge/nsh/releases/download/v0.5.0/install.sh --output "$RUNNER_TEMP/install-nsh.sh"
+          curl --fail --show-error --location https://github.com/longbridge/nsh/releases/download/v0.9.0/install.sh --output "$RUNNER_TEMP/install-nsh.sh"
           sh "$RUNNER_TEMP/install-nsh.sh"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/nsh" --version
-      - name: Install NSH 0.5.0 (Windows)
+      - name: Install NSH 0.9.0 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          NSH_VERSION: v0.5.0
+          NSH_VERSION: v0.9.0
         run: |
-          Invoke-WebRequest https://github.com/longbridge/nsh/releases/download/v0.5.0/install.ps1 -OutFile "$env:RUNNER_TEMP\install-nsh.ps1"
+          Invoke-WebRequest https://github.com/longbridge/nsh/releases/download/v0.9.0/install.ps1 -OutFile "$env:RUNNER_TEMP\install-nsh.ps1"
           & "$env:RUNNER_TEMP\install-nsh.ps1"
           "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
@@ -391,7 +391,7 @@ jobs:
             echo 'LUMINEL_APPLE_NOTARY_PROFILE=luminel-ci' >> "$GITHUB_ENV"
           fi
       - name: Materialize Android signing key
-        if: matrix.target == 'android' && env.SIGNED_RELEASE == 'true'
+        if: matrix.target == 'android'
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -399,7 +399,7 @@ jobs:
           set -euo pipefail
           test -n "$ANDROID_KEYSTORE_BASE64"
           umask 077
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/luminel-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/luminel-release.jks"
           echo "LUMINEL_ANDROID_KEYSTORE=$RUNNER_TEMP/luminel-release.jks" >> "$GITHUB_ENV"
       - name: Materialize Windows signing certificate
         if: matrix.target == 'windows' && env.SIGNED_RELEASE == 'true'
@@ -422,8 +422,7 @@ jobs:
         run: |
           set -euo pipefail
           mode=unsigned
-          if [[ '${{ matrix.target }}' == android ]]; then mode=debug; fi
-          if [[ "$SIGNED_RELEASE" == true ]]; then mode=release; fi
+          if [[ '${{ matrix.target }}' == android || "$SIGNED_RELEASE" == true ]]; then mode=release; fi
           args=('${{ matrix.target }}' --mode "$mode" --out 'dist/native/${{ matrix.target }}')
           if [[ '${{ matrix.target }}' == macos ]]; then args+=(--arch universal); fi
           if [[ '${{ matrix.target }}' == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi

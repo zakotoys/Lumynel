@@ -60,11 +60,11 @@ Available as a native application across desktop and mobile:
 
 | Platform | Package | Updates |
 | :--- | :--- | :--- |
-| **Windows** | `Luminel-setup.exe` · `Luminel.zip` | In-app updates |
-| **macOS** | `Luminel.dmg` *(Apple Silicon & Intel)* | In-app updates |
-| **Linux** | `Luminel.tar.gz` *(not OS-code-signed)* | In-app updates |
-| **Android** | Universal `.apk` / `.aab` | Manual package install |
-| **iOS** | `.ipa` *(signed or self-signable)* | Manual package install |
+| **Windows** | `Luminel-setup.exe` · `Luminel.zip` *(unsigned)* | In-app updates |
+| **macOS** | `Luminel.dmg` *(Apple Silicon & Intel · ad hoc signed)* | In-app updates |
+| **Linux** | `Luminel.tar.gz` *(unsigned)* | In-app updates |
+| **Android** | Universal `.apk` / `.aab` *(release keystore)* | Manual package install |
+| **iOS** | `Luminel-ios-UNSIGNED.ipa` *(self-sign before install)* | Manual package install |
 
 ---
 
