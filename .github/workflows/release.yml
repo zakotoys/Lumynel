@@ -1,0 +1,505 @@
+name: Native Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source branch, tag (v*), or commit SHA in ZakoToys/Luminel
+        type: string
+        required: true
+        default: main
+      signed:
+        description: Use protected release signing secrets (all platforms; fails if missing)
+        type: boolean
+        default: false
+      android_format:
+        description: Android artifact format (AAB requires signed=true)
+        type: choice
+        options: [apk, aab]
+        default: apk
+  repository_dispatch:
+    types: [luminel-release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}-${{ github.event.client_payload.signed || inputs.signed || false }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  LUMINEL_SOURCE_REPOSITORY: ZakoToys/Luminel
+
+jobs:
+  plan:
+    if: (github.event_name == 'repository_dispatch' && github.event.action == 'luminel-release') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    name: Plan immutable native release
+    runs-on: ubuntu-24.04
+    outputs:
+      signed: ${{ steps.plan.outputs.signed }}
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      revision: ${{ steps.plan.outputs.revision }}
+      tag: ${{ steps.plan.outputs.tag }}
+      name: ${{ steps.plan.outputs.name }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      channel: ${{ steps.plan.outputs.channel }}
+      android_format: ${{ steps.plan.outputs.android_format }}
+    steps:
+      - name: Resolve source reference and release options
+        id: resolve
+        uses: actions/github-script@v9
+        env:
+          HAS_SOURCE_TOKEN: ${{ secrets.LUMINEL_SOURCE_TOKEN != '' }}
+        with:
+          script: |
+            if (process.env.HAS_SOURCE_TOKEN !== 'true') {
+              throw new Error('Missing LUMINEL_SOURCE_TOKEN secret required to check out ZakoToys/Luminel.');
+            }
+            const dispatch = context.eventName === 'repository_dispatch';
+            const manual = context.eventName === 'workflow_dispatch' && context.ref === 'refs/heads/main';
+            if (!dispatch && !manual) throw new Error('Unsupported native release event.');
+            const source = dispatch ? (context.payload.client_payload || {}) : (context.payload.inputs || {});
+            const rawRef = String(source.source_ref || (manual ? 'main' : '')).trim();
+            if (!rawRef || /[\s\x00-\x1f\x7f]/.test(rawRef) || rawRef.startsWith('-') || rawRef.includes('..')) {
+              throw new Error(`Invalid source_ref: ${rawRef || '(empty)'}`);
+            }
+            const rawSha = dispatch ? String(source.source_sha || '').trim() : '';
+            if (rawSha && !/^[0-9a-f]{40}$/.test(rawSha)) {
+              throw new Error('Invalid source_sha in repository_dispatch payload.');
+            }
+            const requestedSigned = String(source.signed) === 'true';
+            const androidFormat = String(source.android_format || 'apk');
+            let tagPush = false;
+            let tagName = '';
+            let checkoutRef = '';
+            let expectedSha = rawSha;
+            if (rawRef.startsWith('refs/tags/')) {
+              tagName = rawRef.slice('refs/tags/'.length);
+              if (!tagName.startsWith('v')) throw new Error('Release tags must use a v-prefixed SemVer.');
+              tagPush = true;
+              checkoutRef = rawRef;
+            } else if (!dispatch && /^v\d+\./.test(rawRef)) {
+              tagName = rawRef;
+              tagPush = true;
+              checkoutRef = `refs/tags/${rawRef}`;
+            } else if (rawRef === 'main' || rawRef === 'refs/heads/main') {
+              checkoutRef = expectedSha || 'refs/heads/main';
+            } else if (dispatch) {
+              throw new Error('repository_dispatch source_ref must be refs/heads/main or refs/tags/v*.');
+            } else {
+              if (requestedSigned) throw new Error('Signed non-tag builds are restricted to main.');
+              checkoutRef = rawRef;
+              if (/^[0-9a-f]{40}$/.test(rawRef)) expectedSha = rawRef;
+            }
+            const signed = tagPush || requestedSigned;
+            if (!['apk', 'aab'].includes(androidFormat) || (!signed && androidFormat === 'aab')) {
+              throw new Error('AAB requires a signed release.');
+            }
+            for (const [key, value] of Object.entries({
+              checkout_ref: checkoutRef,
+              expected_sha: expectedSha,
+              tag_push: tagPush,
+              tag_name: tagName,
+              signed,
+              android_format: androidFormat,
+            })) {
+              core.setOutput(key, String(value));
+            }
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
+          token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
+      - name: Validate metadata and select release channel
+        id: plan
+        uses: actions/github-script@v9
+        env:
+          EXPECTED_SHA: ${{ steps.resolve.outputs.expected_sha }}
+          TAG_PUSH: ${{ steps.resolve.outputs.tag_push }}
+          TAG_NAME: ${{ steps.resolve.outputs.tag_name }}
+          SIGNED: ${{ steps.resolve.outputs.signed }}
+          ANDROID_FORMAT: ${{ steps.resolve.outputs.android_format }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+            const manifest = JSON.parse(fs.readFileSync('app/nsh.json', 'utf8'));
+            const { parseVersion } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release/updates.mjs`);
+            if (!manifest.rust || !manifest.root || manifest.name !== 'Luminel' || manifest.id !== 'io.github.zakotoys.luminel') {
+              throw new Error('Expected owned Luminel pure-Rust application metadata in app/nsh.json.');
+            }
+            parseVersion(manifest.version);
+            const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+            if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('Invalid checked-out revision.');
+            if (process.env.EXPECTED_SHA && revision !== process.env.EXPECTED_SHA) {
+              throw new Error('Checked-out source revision does not match dispatched source_sha.');
+            }
+            const build = String(context.runNumber);
+            if (!/^[1-9]\d*$/.test(build) || Number(build) > 0xffff_ffff) throw new Error('Invalid workflow build number.');
+            const tagPush = process.env.TAG_PUSH === 'true';
+            const signed = process.env.SIGNED === 'true';
+            const androidFormat = process.env.ANDROID_FORMAT || 'apk';
+            let version = manifest.version;
+            let tag = `build-${build}-${revision.slice(0, 7)}`;
+            let prerelease = true;
+            if (tagPush) {
+              tag = process.env.TAG_NAME;
+              if (!tag.startsWith('v')) throw new Error('Release tags must use a v-prefixed SemVer.');
+              const parsed = parseVersion(tag.slice(1));
+              version = tag.slice(1);
+              if (version !== manifest.version) throw new Error('Tag version must match app/nsh.json at the checked-out revision.');
+              prerelease = Boolean(parsed.prerelease.length);
+            }
+            const name = tagPush ? `Luminel ${tag}` : `Luminel ${version} build ${build} (${signed ? 'signed preview' : 'development'})`;
+            const channel = prerelease ? 'preview' : 'stable';
+            for (const [key, value] of Object.entries({
+              signed, version, build, revision, tag, name, prerelease, channel, android_format: androidFormat,
+            })) {
+              core.setOutput(key, String(value));
+            }
+
+  verify:
+    name: Verify packaging scripts & workspace layout
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.revision }}
+          token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
+      - name: Check packaging and publication scripts
+        run: node scripts/test-scripts.mjs --require-python
+      - name: Verify Rust workspace layout
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          const files = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { encoding: 'utf8' }).trim().split('\n');
+          for (const file of ['Cargo.toml', 'Cargo.lock', 'DESIGN.md', 'justfile', 'app/nsh.json', 'app/theme.json', 'app/Cargo.toml', 'docs/design/themes.json', 'LICENSE', 'scripts/package.mjs', 'scripts/publish-release.mjs', 'scripts/windows-package.ps1']) {
+            assert(files.includes(file), `Missing expected workspace file: ${file}`);
+          }
+          for (const directory of [
+            'app/src/',
+            'app/assets/',
+            'crates/luminel-foundation/src/',
+            'crates/luminel-catalogue/src/',
+            'crates/luminel-protocol/src/',
+            'crates/luminel-scoring/src/',
+            'crates/luminel-interop/src/',
+            'crates/luminel-ledger/src/',
+            'crates/luminel-core/src/',
+            'data/',
+            'notices/',
+          ]) {
+            assert(files.some(file => file.startsWith(directory)), `Missing expected workspace directory: ${directory}`);
+          }
+          NODE
+
+  verify-rust:
+    name: Verify Rust workspace
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.revision }}
+          token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
+          persist-credentials: false
+      - name: Install Rust 1.100.0 for Apple silicon
+        run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check and test the Rust workspace
+        run: |
+          cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+          cargo test --locked --workspace --target aarch64-apple-darwin
+
+  package:
+    name: ${{ matrix.target }} native package
+    needs: [plan, verify, verify-rust]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows
+            os: windows-2022
+          - target: macos
+            os: macos-15
+          - target: linux
+            os: ubuntu-24.04
+          - target: android
+            os: macos-15
+          - target: ios
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
+    timeout-minutes: 180
+    env:
+      SIGNED_RELEASE: ${{ needs.plan.outputs.signed }}
+      LUMINEL_VERSION: ${{ needs.plan.outputs.version }}
+      LUMINEL_BUILD: ${{ needs.plan.outputs.build }}
+      LUMINEL_REVISION: ${{ needs.plan.outputs.revision }}
+      LUMINEL_CHANNEL: ${{ needs.plan.outputs.channel }}
+      LUMINEL_UPDATE_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_PUBLIC_KEY }}
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.revision }}
+          token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
+      - name: Install Rust and native targets
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          if [[ '${{ matrix.target }}' == macos ]]; then
+            rustup target add --toolchain 1.100.0 aarch64-apple-darwin x86_64-apple-darwin
+          elif [[ '${{ matrix.target }}' == ios ]]; then
+            rustup target add --toolchain 1.100.0 aarch64-apple-ios aarch64-apple-ios-sim
+          elif [[ '${{ matrix.target }}' == android ]]; then
+            rustup target add --toolchain 1.100.0 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          elif [[ '${{ matrix.target }}' == windows ]]; then
+            rustup target add --toolchain 1.100.0 x86_64-pc-windows-msvc
+          elif [[ '${{ matrix.target }}' == linux ]]; then
+            rustup target add --toolchain 1.100.0 x86_64-unknown-linux-gnu
+          fi
+      - name: Linux native SDKs
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev libudev-dev
+      - name: Windows C++ environment
+        if: matrix.target == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Select native MSVC linker
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (!(Test-Path -LiteralPath $linker)) { throw 'MSVC linker is missing from the selected Visual Studio toolchain.' }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Verify Windows archive & installer helpers
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-archive.test.ps1
+          powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install.test.ps1
+      - name: Select installed Apple SDK
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+      - name: Install NSH 0.5.0 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          NSH_VERSION: v0.5.0
+        run: |
+          curl --fail --show-error --location https://github.com/longbridge/nsh/releases/download/v0.5.0/install.sh --output "$RUNNER_TEMP/install-nsh.sh"
+          sh "$RUNNER_TEMP/install-nsh.sh"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" --version
+      - name: Install NSH 0.5.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NSH_VERSION: v0.5.0
+        run: |
+          Invoke-WebRequest https://github.com/longbridge/nsh/releases/download/v0.5.0/install.ps1 -OutFile "$env:RUNNER_TEMP\install-nsh.ps1"
+          & "$env:RUNNER_TEMP\install-nsh.ps1"
+          "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          & "$env:LOCALAPPDATA\nsh\bin\nsh.exe" --version
+      - name: Install iOS runtime component
+        if: matrix.target == 'ios'
+        run: nsh component add ios
+      - uses: actions/setup-java@v4
+        if: matrix.target == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        if: matrix.target == 'android'
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Android SDK and NDK
+        if: matrix.target == 'android'
+        shell: bash
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.1' 'platform-tools' 'ndk;27.2.12479018'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          nsh component add android
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS' && matrix.target != 'android' && env.SIGNED_RELEASE == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          IOS_PROFILE_BASE64: ${{ secrets.IOS_PROFILE_BASE64 }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_CERTIFICATE_BASE64" && test -n "$APPLE_CERTIFICATE_PASSWORD" && test -n "$KEYCHAIN_PASSWORD"
+          umask 077
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/luminel-signing.keychain-db"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$RUNNER_TEMP/luminel-signing.keychain-db"
+          security list-keychains -d user -s "$RUNNER_TEMP/luminel-signing.keychain-db" "$HOME/Library/Keychains/login.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
+          if [[ '${{ matrix.target }}' == ios ]]; then
+            test -n "$IOS_PROFILE_BASE64"
+            printf '%s' "$IOS_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/Luminel.mobileprovision"
+            echo "LUMINEL_IOS_PROFILE=$RUNNER_TEMP/Luminel.mobileprovision" >> "$GITHUB_ENV"
+          else
+            test -n "$APPLE_NOTARY_KEY_BASE64" && test -n "$APPLE_NOTARY_KEY_ID" && test -n "$APPLE_NOTARY_ISSUER"
+            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            xcrun notarytool store-credentials luminel-ci --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER"
+            echo 'LUMINEL_APPLE_NOTARY_PROFILE=luminel-ci' >> "$GITHUB_ENV"
+          fi
+      - name: Materialize Android signing key
+        if: matrix.target == 'android' && env.SIGNED_RELEASE == 'true'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/luminel-release.jks"
+          echo "LUMINEL_ANDROID_KEYSTORE=$RUNNER_TEMP/luminel-release.jks" >> "$GITHUB_ENV"
+      - name: Materialize Windows signing certificate
+        if: matrix.target == 'windows' && env.SIGNED_RELEASE == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+        run: |
+          if (!$env:WINDOWS_PFX_BASE64) { throw 'WINDOWS_PFX_BASE64 is required for a signed release.' }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\luminel-signing.pfx", [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+          "LUMINEL_WINDOWS_PFX=$env:RUNNER_TEMP\luminel-signing.pfx" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Package standalone native app
+        shell: bash
+        env:
+          LUMINEL_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          LUMINEL_IOS_SIGN_IDENTITY: ${{ secrets.IOS_SIGN_IDENTITY }}
+          LUMINEL_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LUMINEL_WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          ANDROID_FORMAT: ${{ needs.plan.outputs.android_format }}
+        run: |
+          set -euo pipefail
+          mode=unsigned
+          if [[ '${{ matrix.target }}' == android ]]; then mode=debug; fi
+          if [[ "$SIGNED_RELEASE" == true ]]; then mode=release; fi
+          args=('${{ matrix.target }}' --mode "$mode" --out 'dist/native/${{ matrix.target }}')
+          if [[ '${{ matrix.target }}' == macos ]]; then args+=(--arch universal); fi
+          if [[ '${{ matrix.target }}' == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi
+          GITHUB_SHA="$LUMINEL_REVISION" node scripts/package.mjs "${args[@]}"
+      - name: Upload native artifacts and notices
+        uses: actions/upload-artifact@v7
+        with:
+          name: Luminel-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/native/${{ matrix.target }}/*.zip
+            dist/native/${{ matrix.target }}/*.exe
+            dist/native/${{ matrix.target }}/*.tar.gz
+            dist/native/${{ matrix.target }}/*.dmg
+            dist/native/${{ matrix.target }}/*.apk
+            dist/native/${{ matrix.target }}/*.aab
+            dist/native/${{ matrix.target }}/*.ipa
+            dist/native/${{ matrix.target }}/SHA256SUMS
+            dist/native/${{ matrix.target }}/release.json
+            dist/native/${{ matrix.target }}/notices/
+      - name: Delete transient Unix signing material
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/luminel-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/luminel-signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/Luminel.mobileprovision" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/luminel-release.jks"
+      - name: Delete transient Windows signing material
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item "$env:RUNNER_TEMP\luminel-signing.pfx" -Force -ErrorAction SilentlyContinue
+
+  release:
+    name: Publish immutable native release
+    needs: [plan, verify, verify-rust, package]
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_NAME: ${{ needs.plan.outputs.name }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.plan.outputs.revision }}
+      RELEASE_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      SIGNED_RELEASE: ${{ needs.plan.outputs.signed }}
+      LUMINEL_BUILD: ${{ needs.plan.outputs.build }}
+      LUMINEL_CHANNEL: ${{ needs.plan.outputs.channel }}
+      LUMINEL_RELEASE_REPOSITORY: ZakoToys/Lumynel
+      LUMINEL_RELEASE_BRANCH: main
+      LUMINEL_UPDATE_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_PUBLIC_KEY }}
+      LUMINEL_UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_SIGNING_PUBLIC_KEY }}
+      LUMINEL_UPDATE_PREVIOUS_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_PREVIOUS_PUBLIC_KEY }}
+      RELEASE_ROOT: release-assets
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
+          ref: ${{ needs.plan.outputs.revision }}
+          token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Luminel-*
+          path: release-assets
+      - name: Validate and publish release
+        uses: actions/github-script@v9
+        env:
+          LUMINEL_UPDATE_PRIVATE_KEY: ${{ secrets.LUMINEL_UPDATE_PRIVATE_KEY }}
+        with:
+          github-token: ${{ secrets.LUMINEL_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          script: |
+            const { default: publish } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/publish-release.mjs`);
+            await publish({ github, context, core });
