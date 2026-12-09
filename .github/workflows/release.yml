@@ -440,7 +440,7 @@ jobs:
           if [[ '${{ matrix.target }}' == macos ]]; then args+=(--arch universal); fi
           if [[ '${{ matrix.target }}' == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi
           GITHUB_SHA="$LUMINEL_REVISION" node scripts/package.mjs "${args[@]}"
-      - name: Upload native artifacts and notices
+      - name: Upload native artifacts
         uses: actions/upload-artifact@v7
         with:
           name: Luminel-${{ matrix.target }}
@@ -456,7 +456,6 @@ jobs:
             dist/native/${{ matrix.target }}/*.ipa
             dist/native/${{ matrix.target }}/SHA256SUMS
             dist/native/${{ matrix.target }}/release.json
-            dist/native/${{ matrix.target }}/notices/
       - name: Delete transient Unix signing material
         if: always() && runner.os != 'Windows'
         shell: bash
