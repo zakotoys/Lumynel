@@ -40,6 +40,7 @@ jobs:
     if: (github.event_name == 'repository_dispatch' && github.event.action == 'luminel-release') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     name: Plan immutable native release
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       signed: ${{ steps.plan.outputs.signed }}
       version: ${{ steps.plan.outputs.version }}
@@ -217,8 +218,8 @@ jobs:
   verify-rust:
     name: Verify Rust workspace
     needs: plan
-    runs-on: macos-15
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -226,13 +227,20 @@ jobs:
           ref: ${{ needs.plan.outputs.revision }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
-      - name: Install Rust 1.100.0 for Apple silicon
-        run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev libudev-dev
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-rust
+          cache-on-failure: true
       - name: Check and test the Rust workspace
         run: |
-          cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
-          cargo test --locked --workspace --target aarch64-apple-darwin
+          cargo check --locked --workspace --all-targets
+          cargo test --locked --workspace
 
   package:
     name: ${{ matrix.target }} native package
@@ -248,13 +256,14 @@ jobs:
           - target: linux
             os: ubuntu-24.04
           - target: android
-            os: macos-15
+            os: ubuntu-24.04
           - target: ios
             os: macos-15
     runs-on: ${{ matrix.os }}
     environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
     timeout-minutes: 180
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       SIGNED_RELEASE: ${{ needs.plan.outputs.signed }}
       LUMINEL_VERSION: ${{ needs.plan.outputs.version }}
       LUMINEL_BUILD: ${{ needs.plan.outputs.build }}
@@ -294,7 +303,7 @@ jobs:
           key: package-${{ matrix.target }}-nsh-0.9.0
           cache-on-failure: true
       - name: Linux native SDKs
-        if: matrix.target == 'linux'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev libudev-dev
@@ -377,7 +386,7 @@ jobs:
           set -euo pipefail
           test -n "$APPLE_CERTIFICATE_BASE64" && test -n "$APPLE_CERTIFICATE_PASSWORD" && test -n "$KEYCHAIN_PASSWORD"
           umask 077
-          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
           security set-keychain-settings -lut 21600 "$RUNNER_TEMP/luminel-signing.keychain-db"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
@@ -386,11 +395,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
           if [[ '${{ matrix.target }}' == ios ]]; then
             test -n "$IOS_PROFILE_BASE64"
-            printf '%s' "$IOS_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/Luminel.mobileprovision"
+            printf '%s' "$IOS_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/Luminel.mobileprovision"
             echo "LUMINEL_IOS_PROFILE=$RUNNER_TEMP/Luminel.mobileprovision" >> "$GITHUB_ENV"
           else
             test -n "$APPLE_NOTARY_KEY_BASE64" && test -n "$APPLE_NOTARY_KEY_ID" && test -n "$APPLE_NOTARY_ISSUER"
-            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
             xcrun notarytool store-credentials luminel-ci --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER"
             echo 'LUMINEL_APPLE_NOTARY_PROFILE=luminel-ci' >> "$GITHUB_ENV"
           fi
@@ -412,16 +421,16 @@ jobs:
           WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
         run: |
           if (!$env:WINDOWS_PFX_BASE64) { throw 'WINDOWS_PFX_BASE64 is required for a signed release.' }
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\luminel-signing.pfx", [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\luminel-signing.pfx", [Convert]::FromBase64String(($env:WINDOWS_PFX_BASE64 -replace '\s','')))
           "LUMINEL_WINDOWS_PFX=$env:RUNNER_TEMP\luminel-signing.pfx" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Package standalone native app
         shell: bash
         env:
-          LUMINEL_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          LUMINEL_IOS_SIGN_IDENTITY: ${{ secrets.IOS_SIGN_IDENTITY }}
-          LUMINEL_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          LUMINEL_WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          LUMINEL_MACOS_SIGN_IDENTITY: ${{ matrix.target == 'macos' && needs.plan.outputs.signed == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          LUMINEL_IOS_SIGN_IDENTITY: ${{ matrix.target == 'ios' && needs.plan.outputs.signed == 'true' && secrets.IOS_SIGN_IDENTITY || '' }}
+          LUMINEL_ANDROID_KEY_ALIAS: ${{ matrix.target == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
+          NSH_KEYSTORE_PASSWORD: ${{ matrix.target == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          LUMINEL_WINDOWS_PFX_PASSWORD: ${{ matrix.target == 'windows' && needs.plan.outputs.signed == 'true' && secrets.WINDOWS_PFX_PASSWORD || '' }}
           ANDROID_FORMAT: ${{ needs.plan.outputs.android_format }}
         run: |
           set -euo pipefail
@@ -464,6 +473,7 @@ jobs:
     name: Publish immutable native release
     needs: [plan, verify, verify-rust, package]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
     permissions:
       contents: write
