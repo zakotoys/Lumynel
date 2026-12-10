@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ (github.event.client_payload.source_ref || inputs.source_ref || 'main') == 'refs/heads/main' && 'main' || startsWith(github.event.client_payload.source_ref || inputs.source_ref || '', 'refs/tags/') && format('tag-{0}', github.event.client_payload.source_ref || inputs.source_ref) || (startsWith(inputs.source_ref || '', 'v') && format('tag-refs/tags/{0}', inputs.source_ref) || (github.event.client_payload.source_ref || inputs.source_ref || 'main')) }}-${{ github.event.client_payload.signed || inputs.signed || false }}-${{ github.event.client_payload.android_format || inputs.android_format || 'apk' }}
+  group: ${{ startsWith(github.event.client_payload.source_ref || inputs.source_ref || '', 'refs/tags/') && format('release-tag-{0}', github.event.client_payload.source_ref || inputs.source_ref) || startsWith(inputs.source_ref || '', 'v') && format('release-tag-refs/tags/{0}', inputs.source_ref) || format('release-{0}-{1}-{2}', (github.event.client_payload.source_ref || inputs.source_ref || 'main') == 'refs/heads/main' && 'main' || (github.event.client_payload.source_ref || inputs.source_ref || 'main'), github.event.client_payload.signed || inputs.signed || false, github.event.client_payload.android_format || inputs.android_format || 'apk') }}
   cancel-in-progress: false
 
 env:
@@ -97,18 +97,35 @@ jobs:
             } else if (rawRef === 'main' || rawRef === 'refs/heads/main') {
               checkoutRef = expectedSha || 'refs/heads/main';
             } else if (!dispatch && /^[0-9a-f]{40}$/.test(rawRef)) {
-              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
-                owner: 'ZakoToys',
-                repo: 'Luminel',
-                basehead: `${rawRef}...main`,
-              });
-              if (!['identical', 'ahead'].includes(cmp.status) || cmp.behind_by !== 0) {
-                throw new Error(`Refusing commit ${rawRef}: manual SHA releases must be on ZakoToys/Luminel main.`);
-              }
               checkoutRef = rawRef;
               expectedSha = rawRef;
             } else {
               throw new Error('source_ref must be main, refs/heads/main, a v* tag, or a commit SHA on main.');
+            }
+            if (tagPush) {
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                owner: 'ZakoToys',
+                repo: 'Luminel',
+                basehead: `refs/tags/${tagName}...main`,
+              });
+              if (!['identical', 'ahead'].includes(cmp.status) || cmp.behind_by !== 0) {
+                throw new Error(`Refusing tag ${tagName}: release tags must point to a commit on ZakoToys/Luminel main.`);
+              }
+              if (expectedSha && cmp.base_commit?.sha && cmp.base_commit.sha !== expectedSha) {
+                throw new Error(`Refusing tag ${tagName}: tag moved from dispatched SHA ${expectedSha} to ${cmp.base_commit.sha}.`);
+              }
+              if (!expectedSha && /^[0-9a-f]{40}$/.test(cmp.base_commit?.sha || '')) {
+                expectedSha = cmp.base_commit.sha;
+              }
+            } else if (expectedSha) {
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                owner: 'ZakoToys',
+                repo: 'Luminel',
+                basehead: `${expectedSha}...main`,
+              });
+              if (!['identical', 'ahead'].includes(cmp.status) || cmp.behind_by !== 0) {
+                throw new Error(`Refusing commit ${expectedSha}: release commits must be on ZakoToys/Luminel main.`);
+              }
             }
             if (!['apk', 'aab'].includes(androidFormat)) {
               throw new Error('Unsupported Android artifact format.');
@@ -263,13 +280,20 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/build.rs', 'crates/luminel-assets/src/lib.rs', 'app/assets/*.json') }}
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-
+            cargo-v3-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Prepare Cargo cache freshness
+        if: steps.cargo-cache.outcome == 'success'
+        env:
+          LUMINEL_ASSETS_KEY: ${{ hashFiles('Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
+        run: node scripts/prune-cargo-cache.mjs --prepare
       - name: Build and test the Rust workspace
         run: cargo test --locked --workspace --all-targets
       - name: Prune Cargo cache
         if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          LUMINEL_ASSETS_KEY: ${{ hashFiles('Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
         run: node scripts/prune-cargo-cache.mjs
       - name: Save Cargo cache
         if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -346,9 +370,14 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             app/.nsh/rust-describe/Cargo.lock
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-${{ hashFiles('Cargo.lock', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/build.rs', 'crates/luminel-assets/src/lib.rs', 'app/assets/*.json') }}
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-
+            cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-
+      - name: Prepare Cargo cache freshness
+        if: steps.cargo-cache.outcome == 'success'
+        env:
+          LUMINEL_ASSETS_KEY: ${{ hashFiles('Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
+        run: node scripts/prune-cargo-cache.mjs --prepare
       - name: Refresh NSH lockfile seed on Cargo.lock update
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -628,6 +657,8 @@ jobs:
             dist/native/${{ matrix.target }}/release.json
       - name: Prune Cargo cache
         if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          LUMINEL_ASSETS_KEY: ${{ hashFiles('Cargo.toml', 'crates/luminel-assets/**', 'app/assets/**', 'assets/fonts/inter/InterVariable.woff2', 'assets/brand/luminel-icon*.png', 'notices/*-SOURCES.json') }}
         run: node scripts/prune-cargo-cache.mjs
       - name: Save Cargo & NSH lockfile cache
         if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
