@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Source branch, tag (v*), or commit SHA in ZakoToys/Luminel
+        description: Source main branch, tag (v*), or commit SHA on main in ZakoToys/Luminel
         type: string
         required: true
         default: main
@@ -24,15 +24,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}-${{ github.event.client_payload.signed || inputs.signed || false }}
+  group: release-${{ (github.event.client_payload.source_ref || inputs.source_ref || 'main') == 'refs/heads/main' && 'main' || startsWith(github.event.client_payload.source_ref || inputs.source_ref || '', 'refs/tags/') && format('tag-{0}', github.event.client_payload.source_ref || inputs.source_ref) || (startsWith(inputs.source_ref || '', 'v') && format('tag-refs/tags/{0}', inputs.source_ref) || (github.event.client_payload.source_ref || inputs.source_ref || 'main')) }}-${{ github.event.client_payload.signed || inputs.signed || false }}-${{ github.event.client_payload.android_format || inputs.android_format || 'apk' }}
   cancel-in-progress: false
 
 env:
   RUSTUP_TOOLCHAIN: 1.100.0
+  NSH_VERSION: v0.9.0
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RUNNER_LTO: thin
+  CARGO_PROFILE_RUNNER_CODEGEN_UNITS: '16'
   CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
   LUMINEL_SOURCE_REPOSITORY: ZakoToys/Luminel
 
 jobs:
@@ -54,10 +58,11 @@ jobs:
     steps:
       - name: Resolve source reference and release options
         id: resolve
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           HAS_SOURCE_TOKEN: ${{ secrets.LUMINEL_SOURCE_TOKEN != '' }}
         with:
+          github-token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           script: |
             if (process.env.HAS_SOURCE_TOKEN !== 'true') {
               throw new Error('Missing LUMINEL_SOURCE_TOKEN secret required to check out ZakoToys/Luminel.');
@@ -91,14 +96,20 @@ jobs:
               checkoutRef = `refs/tags/${rawRef}`;
             } else if (rawRef === 'main' || rawRef === 'refs/heads/main') {
               checkoutRef = expectedSha || 'refs/heads/main';
-            } else if (dispatch) {
-              throw new Error('repository_dispatch source_ref must be refs/heads/main or refs/tags/v*.');
-            } else {
-              if (requestedSigned) throw new Error('Signed non-tag builds are restricted to main.');
+            } else if (!dispatch && /^[0-9a-f]{40}$/.test(rawRef)) {
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                owner: 'ZakoToys',
+                repo: 'Luminel',
+                basehead: `${rawRef}...main`,
+              });
+              if (!['identical', 'ahead'].includes(cmp.status) || cmp.behind_by !== 0) {
+                throw new Error(`Refusing commit ${rawRef}: manual SHA releases must be on ZakoToys/Luminel main.`);
+              }
               checkoutRef = rawRef;
-              if (/^[0-9a-f]{40}$/.test(rawRef)) expectedSha = rawRef;
+              expectedSha = rawRef;
+            } else {
+              throw new Error('source_ref must be main, refs/heads/main, a v* tag, or a commit SHA on main.');
             }
-            const signed = requestedSigned;
             if (!['apk', 'aab'].includes(androidFormat)) {
               throw new Error('Unsupported Android artifact format.');
             }
@@ -107,24 +118,24 @@ jobs:
               expected_sha: expectedSha,
               tag_push: tagPush,
               tag_name: tagName,
-              signed,
+              signed: requestedSigned,
               android_format: androidFormat,
             })) {
               core.setOutput(key, String(value));
             }
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
           ref: ${{ steps.resolve.outputs.checkout_ref }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
+          sparse-checkout: |
+            app/nsh.json
+            scripts/release
+          sparse-checkout-cone-mode: false
       - name: Validate metadata and select release channel
         id: plan
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           EXPECTED_SHA: ${{ steps.resolve.outputs.expected_sha }}
           TAG_PUSH: ${{ steps.resolve.outputs.tag_push }}
@@ -174,18 +185,18 @@ jobs:
     name: Verify packaging scripts & workspace layout
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
           ref: ${{ needs.plan.outputs.revision }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+          sparse-checkout: scripts
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
       - name: Check packaging and publication scripts
         run: node scripts/test-scripts.mjs --require-python
       - name: Verify Rust workspace layout
@@ -195,12 +206,19 @@ jobs:
           import assert from 'node:assert/strict';
           import { execFileSync } from 'node:child_process';
           const files = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { encoding: 'utf8' }).trim().split('\n');
-          for (const file of ['Cargo.toml', 'Cargo.lock', 'DESIGN.md', 'justfile', 'app/nsh.json', 'app/theme.json', 'app/Cargo.toml', 'docs/design/themes.json', 'LICENSE', 'scripts/package.mjs', 'scripts/publish-release.mjs', 'scripts/windows-package.ps1']) {
+          for (const file of [
+            'Cargo.toml', 'Cargo.lock', 'DESIGN.md', 'justfile',
+            'app/nsh.json', 'app/theme.json', 'app/Cargo.toml',
+            'docs/design/themes.json', 'LICENSE',
+            'scripts/package.mjs', 'scripts/publish-release.mjs',
+            'scripts/prune-cargo-cache.mjs', 'scripts/windows-package.ps1',
+          ]) {
             assert(files.includes(file), `Missing expected workspace file: ${file}`);
           }
           for (const directory of [
             'app/src/',
             'app/assets/',
+            'crates/luminel-assets/src/',
             'crates/luminel-foundation/src/',
             'crates/luminel-catalogue/src/',
             'crates/luminel-protocol/src/',
@@ -217,34 +235,56 @@ jobs:
 
   verify-rust:
     name: Verify Rust workspace
-    needs: plan
+    needs: [plan, verify]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
           ref: ${{ needs.plan.outputs.revision }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev libudev-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: verify-rust
-          cache-on-failure: true
-      - name: Check and test the Rust workspace
-        run: |
-          cargo check --locked --workspace --all-targets
-          cargo test --locked --workspace
+          path: |
+            target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/build.rs', 'crates/luminel-assets/src/lib.rs', 'app/assets/*.json') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-verify-rust-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Build and test the Rust workspace
+        run: cargo test --locked --workspace --all-targets
+      - name: Prune Cargo cache
+        if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: node scripts/prune-cargo-cache.mjs
+      - name: Save Cargo cache
+        if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   package:
     name: ${{ matrix.target }} native package
-    needs: [plan, verify, verify-rust]
+    needs: [plan, verify]
     strategy:
       fail-fast: false
       matrix:
@@ -261,8 +301,9 @@ jobs:
             os: macos-15
     runs-on: ${{ matrix.os }}
     environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
-    timeout-minutes: 180
+    timeout-minutes: 90
     env:
+      TARGET: ${{ matrix.target }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       SIGNED_RELEASE: ${{ needs.plan.outputs.signed }}
       LUMINEL_VERSION: ${{ needs.plan.outputs.version }}
@@ -272,51 +313,61 @@ jobs:
       LUMINEL_UPDATE_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_PUBLIC_KEY }}
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
           ref: ${{ needs.plan.outputs.revision }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
       - name: Install Rust and native targets
         shell: bash
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
-          if [[ '${{ matrix.target }}' == macos ]]; then
-            rustup target add --toolchain 1.100.0 aarch64-apple-darwin x86_64-apple-darwin
-          elif [[ '${{ matrix.target }}' == ios ]]; then
-            rustup target add --toolchain 1.100.0 aarch64-apple-ios aarch64-apple-ios-sim
-          elif [[ '${{ matrix.target }}' == android ]]; then
-            rustup target add --toolchain 1.100.0 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          elif [[ '${{ matrix.target }}' == windows ]]; then
-            rustup target add --toolchain 1.100.0 x86_64-pc-windows-msvc
-          elif [[ '${{ matrix.target }}' == linux ]]; then
-            rustup target add --toolchain 1.100.0 x86_64-unknown-linux-gnu
-          fi
-      - uses: Swatinem/rust-cache@v2
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup default "$RUSTUP_TOOLCHAIN"
+          case "$TARGET" in
+            macos)   rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-darwin x86_64-apple-darwin ;;
+            ios)     rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-ios ;;
+            android) rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android ;;
+            windows) rustup target add --toolchain "$RUSTUP_TOOLCHAIN" x86_64-pc-windows-msvc ;;
+            linux)   rustup target add --toolchain "$RUSTUP_TOOLCHAIN" x86_64-unknown-linux-gnu ;;
+            *) echo "::error::Unknown target: $TARGET"; exit 1 ;;
+          esac
+      - name: Restore Cargo & NSH lockfile cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: package-${{ matrix.target }}-nsh-0.9.0
-          cache-on-failure: true
+          path: |
+            target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/.nsh/rust-describe/Cargo.lock
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-${{ hashFiles('Cargo.lock', 'app/Cargo.toml', 'crates/*/Cargo.toml', 'crates/luminel-assets/build.rs', 'crates/luminel-assets/src/lib.rs', 'app/assets/*.json') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-nsh-${{ env.NSH_VERSION }}-
+      - name: Refresh NSH lockfile seed on Cargo.lock update
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -f app/.nsh/rust-describe/Cargo.lock
       - name: Linux native SDKs
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev libudev-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev
       - name: Windows C++ environment
         if: matrix.target == 'windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: Select native MSVC linker
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
           $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
           if (!(Test-Path -LiteralPath $linker)) { throw 'MSVC linker is missing from the selected Visual Studio toolchain.' }
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Verify Windows archive & installer helpers
         if: matrix.target == 'windows'
         shell: pwsh
@@ -329,48 +380,154 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-      - name: Install NSH 0.9.0 (Unix)
+      - name: Cache verified NSH 0.9.0 toolchain (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nsh
+          key: nsh-${{ env.NSH_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target == 'android' && 'android' || 'base' }}
+      - name: Install verified NSH 0.9.0 (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        env:
-          NSH_VERSION: v0.9.0
         run: |
-          curl --fail --show-error --location https://github.com/longbridge/nsh/releases/download/v0.9.0/install.sh --output "$RUNNER_TEMP/install-nsh.sh"
-          sh "$RUNNER_TEMP/install-nsh.sh"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/nsh" --version
-      - name: Install NSH 0.9.0 (Windows)
+          set -euo pipefail
+          nsh_dir="$HOME/.nsh"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          if [[ ! -x "$nsh_dir/bin/nsh" ]] || [[ "$("$nsh_dir/bin/nsh" --version 2>/dev/null || true)" != "nsh 0.9.0"* ]]; then
+            case "${RUNNER_OS}/${RUNNER_ARCH}" in
+              Linux/X64)
+                asset="nsh-linux-x86_64.tar.gz"
+                sha256="d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200"
+                ;;
+              macOS/ARM64)
+                asset="nsh-macos-arm64.tar.gz"
+                sha256="eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913"
+                ;;
+              *)
+                echo "::error::Unsupported Unix runner for pinned NSH 0.9.0: ${RUNNER_OS}/${RUNNER_ARCH}"
+                exit 1
+                ;;
+            esac
+            mkdir -p "$work/base"
+            curl --fail --show-error --silent --location --retry 3 --retry-delay 2 \
+              "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/${asset}" \
+              --output "$work/base/$asset"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s  %s\n' "$sha256" "$work/base/$asset" | sha256sum -c -
+            else
+              printf '%s  %s\n' "$sha256" "$work/base/$asset" | shasum -a 256 -c -
+            fi
+            tar -xzf "$work/base/$asset" -C "$work/base"
+            rm -rf "$nsh_dir"
+            mv "$work/base/nsh" "$nsh_dir"
+          fi
+          if [[ "$TARGET" == android && ( ! -f "$nsh_dir/components/android.json" || ! -f "$nsh_dir/runtime/android/release/classes.dex" ) ]]; then
+            android_asset="nsh-android.tar.gz"
+            android_sha256="7ebe9a4e84ca30f1a9cd2e929b18b80d5037caab5a3ceab03142c523fa492b56"
+            mkdir -p "$work/android"
+            curl --fail --show-error --silent --location --retry 3 --retry-delay 2 \
+              "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/${android_asset}" \
+              --output "$work/android/$android_asset"
+            printf '%s  %s\n' "$android_sha256" "$work/android/$android_asset" | sha256sum -c -
+            tar -xzf "$work/android/$android_asset" -C "$work/android"
+            cp -R "$work/android/nsh/." "$nsh_dir/"
+            test -f "$nsh_dir/components/android.json"
+            test -f "$nsh_dir/runtime/android/release/classes.dex"
+          fi
+          echo "$nsh_dir/bin" >> "$GITHUB_PATH"
+          echo "NSH_BIN=$nsh_dir/bin/nsh" >> "$GITHUB_ENV"
+          "$nsh_dir/bin/nsh" --version
+      - name: Cache verified NSH 0.9.0 toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/nsh
+          key: nsh-${{ env.NSH_VERSION }}-Windows-${{ runner.arch }}-base
+      - name: Install verified NSH 0.9.0 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          NSH_VERSION: v0.9.0
         run: |
-          Invoke-WebRequest https://github.com/longbridge/nsh/releases/download/v0.9.0/install.ps1 -OutFile "$env:RUNNER_TEMP\install-nsh.ps1"
-          & "$env:RUNNER_TEMP\install-nsh.ps1"
-          "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          & "$env:LOCALAPPDATA\nsh\bin\nsh.exe" --version
-      - name: Install iOS runtime component
-        if: matrix.target == 'ios'
-        run: nsh component add ios
-      - uses: actions/setup-java@v5
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $nshDir = Join-Path $env:LOCALAPPDATA 'nsh'
+          $nshExe = Join-Path $nshDir 'bin\nsh.exe'
+          $ver = if (Test-Path -LiteralPath $nshExe) { (& $nshExe --version 2>$null) } else { '' }
+          if ($ver -notlike 'nsh 0.9.0*') {
+            $asset = 'nsh-windows-x86_64.zip'
+            $expectedSha = '2FDED0E8D9634A81E4D9CABBA297A7E1A17786664F318EB19851C873E856A8C4'
+            $work = Join-Path $env:RUNNER_TEMP ('nsh-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $work | Out-Null
+            try {
+              $zip = Join-Path $work $asset
+              $url = "https://github.com/longbridge/nsh/releases/download/$($env:NSH_VERSION)/$asset"
+              Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+              $actualSha = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToUpperInvariant()
+              if ($actualSha -ne $expectedSha) {
+                throw "SHA-256 mismatch for ${asset}: expected $expectedSha, got $actualSha"
+              }
+              Expand-Archive -Path $zip -DestinationPath $work -Force
+              if (Test-Path -LiteralPath $nshDir) { Remove-Item -LiteralPath $nshDir -Recurse -Force }
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $nshDir) | Out-Null
+              Move-Item -LiteralPath (Join-Path $work 'nsh') -Destination $nshDir
+            } finally {
+              Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Join-Path $nshDir 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "NSH_BIN=$nshExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $nshExe --version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.target == 'android'
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v4
-        if: matrix.target == 'android'
-        with:
-          packages: platform-tools
-          log-accepted-android-sdk-licenses: false
-      - name: Android SDK and NDK
+      - name: Verify Android SDK and NDK
         if: matrix.target == 'android'
         shell: bash
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.1' 'platform-tools' 'ndk;27.2.12479018'
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          nsh component add android
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ndk_version='27.2.12479018'
+          missing=()
+          [[ -f "$sdk/platforms/android-35/android.jar" ]] || missing+=('platforms;android-35')
+          [[ -d "$sdk/build-tools/35.0.1" ]] || missing+=('build-tools;35.0.1')
+          [[ -d "$sdk/platform-tools" ]] || missing+=('platform-tools')
+          [[ -d "$sdk/ndk/$ndk_version" ]] || missing+=("ndk;$ndk_version")
+          if (( ${#missing[@]} > 0 )); then
+            shopt -s nullglob
+            candidates=("$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager)
+            shopt -u nullglob
+            sdkmanager=""
+            for candidate in "${candidates[@]}"; do
+              if [[ -x "$candidate" ]]; then
+                sdkmanager="$candidate"
+                break
+              fi
+            done
+            test -n "$sdkmanager"
+            yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null || true
+            "$sdkmanager" --sdk_root="$sdk" "${missing[@]}" </dev/null
+          fi
+          test -f "$sdk/platforms/android-35/android.jar"
+          test -d "$sdk/build-tools/35.0.1"
+          test -d "$sdk/ndk/$ndk_version"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/$ndk_version" >> "$GITHUB_ENV"
+      - name: Build native app (isolated from signing secrets)
+        shell: bash
+        env:
+          ANDROID_FORMAT: ${{ needs.plan.outputs.android_format }}
+        run: |
+          set -euo pipefail
+          mode=unsigned
+          if [[ "$TARGET" == android || "$SIGNED_RELEASE" == true ]]; then mode=release; fi
+          stage=build
+          if [[ "$TARGET" == linux || ( "$TARGET" == ios && "$SIGNED_RELEASE" != true ) ]]; then stage=all; fi
+          args=("$TARGET" --mode "$mode" --stage "$stage" --out "dist/native/$TARGET")
+          if [[ "$TARGET" == macos ]]; then args+=(--arch universal); fi
+          if [[ "$TARGET" == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi
+          GITHUB_SHA="$LUMINEL_REVISION" node scripts/package.mjs "${args[@]}"
       - name: Import Apple signing certificate
         if: runner.os == 'macOS' && matrix.target != 'android' && env.SIGNED_RELEASE == 'true'
         shell: bash
@@ -393,7 +550,7 @@ jobs:
           security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$RUNNER_TEMP/luminel-signing.keychain-db"
           security list-keychains -d user -s "$RUNNER_TEMP/luminel-signing.keychain-db" "$HOME/Library/Keychains/login.keychain-db"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$RUNNER_TEMP/luminel-signing.keychain-db"
-          if [[ '${{ matrix.target }}' == ios ]]; then
+          if [[ "$TARGET" == ios ]]; then
             test -n "$IOS_PROFILE_BASE64"
             printf '%s' "$IOS_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/Luminel.mobileprovision"
             echo "LUMINEL_IOS_PROFILE=$RUNNER_TEMP/Luminel.mobileprovision" >> "$GITHUB_ENV"
@@ -420,10 +577,12 @@ jobs:
         env:
           WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
         run: |
+          $ErrorActionPreference = 'Stop'
           if (!$env:WINDOWS_PFX_BASE64) { throw 'WINDOWS_PFX_BASE64 is required for a signed release.' }
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\luminel-signing.pfx", [Convert]::FromBase64String(($env:WINDOWS_PFX_BASE64 -replace '\s','')))
-          "LUMINEL_WINDOWS_PFX=$env:RUNNER_TEMP\luminel-signing.pfx" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Package standalone native app
+          "LUMINEL_WINDOWS_PFX=$env:RUNNER_TEMP\luminel-signing.pfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Sign and finalize native package
+        if: matrix.target != 'linux' && !(matrix.target == 'ios' && needs.plan.outputs.signed != 'true')
         shell: bash
         env:
           LUMINEL_MACOS_SIGN_IDENTITY: ${{ matrix.target == 'macos' && needs.plan.outputs.signed == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
@@ -435,13 +594,24 @@ jobs:
         run: |
           set -euo pipefail
           mode=unsigned
-          if [[ '${{ matrix.target }}' == android || "$SIGNED_RELEASE" == true ]]; then mode=release; fi
-          args=('${{ matrix.target }}' --mode "$mode" --out 'dist/native/${{ matrix.target }}')
-          if [[ '${{ matrix.target }}' == macos ]]; then args+=(--arch universal); fi
-          if [[ '${{ matrix.target }}' == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi
+          if [[ "$TARGET" == android || "$SIGNED_RELEASE" == true ]]; then mode=release; fi
+          args=("$TARGET" --mode "$mode" --stage finalize --out "dist/native/$TARGET")
+          if [[ "$TARGET" == macos ]]; then args+=(--arch universal); fi
+          if [[ "$TARGET" == android ]]; then args+=(--format "$ANDROID_FORMAT"); fi
           GITHUB_SHA="$LUMINEL_REVISION" node scripts/package.mjs "${args[@]}"
+      - name: Delete transient Unix signing material
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/luminel-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/luminel-signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/Luminel.mobileprovision" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/luminel-release.jks"
+      - name: Delete transient Windows signing material
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item "$env:RUNNER_TEMP\luminel-signing.pfx" -Force -ErrorAction SilentlyContinue
       - name: Upload native artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Luminel-${{ matrix.target }}
           if-no-files-found: error
@@ -456,17 +626,20 @@ jobs:
             dist/native/${{ matrix.target }}/*.ipa
             dist/native/${{ matrix.target }}/SHA256SUMS
             dist/native/${{ matrix.target }}/release.json
-      - name: Delete transient Unix signing material
-        if: always() && runner.os != 'Windows'
-        shell: bash
-        run: |
-          if [[ -f "$RUNNER_TEMP/luminel-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/luminel-signing.keychain-db"; fi
-          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/Luminel.mobileprovision" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/luminel-release.jks"
-      - name: Delete transient Windows signing material
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Remove-Item "$env:RUNNER_TEMP\luminel-signing.pfx" -Force -ErrorAction SilentlyContinue
+      - name: Prune Cargo cache
+        if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: node scripts/prune-cargo-cache.mjs
+      - name: Save Cargo & NSH lockfile cache
+        if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/.nsh/rust-describe/Cargo.lock
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   release:
     name: Publish immutable native release
@@ -476,6 +649,8 @@ jobs:
     environment: ${{ needs.plan.outputs.signed == 'true' && 'native-release' || 'native-development' }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       RELEASE_TAG: ${{ needs.plan.outputs.tag }}
       RELEASE_NAME: ${{ needs.plan.outputs.name }}
@@ -492,26 +667,28 @@ jobs:
       LUMINEL_UPDATE_PREVIOUS_PUBLIC_KEY: ${{ vars.LUMINEL_UPDATE_PREVIOUS_PUBLIC_KEY }}
       RELEASE_ROOT: release-assets
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.LUMINEL_SOURCE_REPOSITORY }}
           ref: ${{ needs.plan.outputs.revision }}
           token: ${{ secrets.LUMINEL_SOURCE_TOKEN }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - run: npm ci --prefix scripts/release --ignore-scripts --no-audit --no-fund
-      - uses: actions/download-artifact@v8
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: Luminel-*
           path: release-assets
       - name: Validate and publish release
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           LUMINEL_UPDATE_PRIVATE_KEY: ${{ secrets.LUMINEL_UPDATE_PRIVATE_KEY }}
+          RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}/attest-checksums.txt
         with:
           github-token: ${{ secrets.LUMINEL_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
             const { default: publish } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/publish-release.mjs`);
             await publish({ github, context, core });
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/attest-checksums.txt
