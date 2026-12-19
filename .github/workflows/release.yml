@@ -165,8 +165,8 @@ jobs:
             const { execFileSync } = require('node:child_process');
             const manifest = JSON.parse(fs.readFileSync('app/nsh.json', 'utf8'));
             const { parseVersion } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release/updates.mjs`);
-            if (!manifest.rust || !manifest.root || manifest.name !== 'Luminel' || manifest.id !== 'io.github.zakotoys.luminel') {
-              throw new Error('Expected owned Luminel pure-Rust application metadata in app/nsh.json.');
+            if (manifest.rust !== '.' || manifest.root || manifest.name !== 'Luminel' || manifest.id !== 'io.github.zakotoys.luminel') {
+              throw new Error('Expected Luminel TSX and native application metadata in app/nsh.json.');
             }
             parseVersion(manifest.version);
             const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
